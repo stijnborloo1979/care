@@ -39,17 +39,22 @@ export const GEEN_TURN = 'thuis.geen-turn'
  * toestel; de TURN-server kan niets zien of horen.
  */
 export async function ijsservers(): Promise<RTCIceServer[]> {
-  // 1. Tijdelijke TURN-gegevens via de edge function, als die bestaat.
-  if (sessionStorage.getItem(GEEN_TURN) !== '1') {
-    try {
-      const { data, error } = await supabase.functions.invoke('turn-credentials')
-      const lijst = data?.iceServers as RTCIceServer[] | null | undefined
-      if (!error && Array.isArray(lijst) && lijst.length > 0) return lijst
-      sessionStorage.setItem(GEEN_TURN, '1')
-    } catch {
-      // Niet ingesteld: deze sessie niet opnieuw proberen.
-      sessionStorage.setItem(GEEN_TURN, '1')
+  // 1. Tijdelijke TURN-gegevens via de edge function, bij elk gesprek
+  //    opnieuw gevraagd. Vroeger zette één mislukte poging TURN uit voor de
+  //    hele sessie. Op een iPhone duurt een "sessie" zolang de app open
+  //    staat, soms dagen: één haperend netwerk volstond dan om nooit meer
+  //    via 4G of 5G te kunnen bellen.
+  try {
+    const { data, error } = await supabase.functions.invoke('turn-credentials')
+    const lijst = data?.iceServers as RTCIceServer[] | null | undefined
+    if (!error && Array.isArray(lijst) && lijst.length > 0) {
+      sessionStorage.removeItem(GEEN_TURN)
+      return zonderPoort53(lijst)
     }
+    sessionStorage.setItem(GEEN_TURN, '1')
+  } catch {
+    // Niet ingesteld of geen netwerk: alleen de melding onthouden.
+    sessionStorage.setItem(GEEN_TURN, '1')
   }
 
   // 2. Vaste gegevens uit de omgeving, als die gezet zijn.
@@ -69,6 +74,22 @@ export async function ijsservers(): Promise<RTCIceServer[]> {
   //    wifi-netwerk onmogelijk.
   if (!stun) servers.push({ urls: 'stun:stun.cloudflare.com:3478' })
   return servers
+}
+
+/**
+ * Cloudflare geeft ook adressen op poort 53 terug. Browsers blokkeren die
+ * poort; zo'n adres levert niets op behalve wachten. Cloudflare raadt zelf
+ * aan ze weg te filteren.
+ */
+export function zonderPoort53(lijst: RTCIceServer[]): RTCIceServer[] {
+  return lijst
+    .map((s) => {
+      const urls = (Array.isArray(s.urls) ? s.urls : [s.urls]).filter(
+        (u) => !/:53(\?|$)/.test(String(u)),
+      )
+      return { ...s, urls }
+    })
+    .filter((s) => s.urls.length > 0)
 }
 
 export function heeftTurn() {
@@ -93,6 +114,7 @@ type Signaal =
   | { soort: 'klaar' }
   | { soort: 'offer'; sdp: RTCSessionDescriptionInit }
   | { soort: 'answer'; sdp: RTCSessionDescriptionInit }
+  | { soort: 'kandidaat'; kandidaat: RTCIceCandidateInit }
   | { soort: 'hangup' }
 
 /**
@@ -242,14 +264,23 @@ export function useWebRTC(callId: string | null, rol: 'beller' | 'ontvanger') {
 
       // Oudere Safari-versies melden connectionState niet altijd; de
       // ICE-status wel. Beide kijken, dan mis je geen van de twee.
+      let verbonden = false
       pc.oniceconnectionstatechange = () => {
         if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          verbonden = true
           setState('active')
+        }
+        if (pc.iceConnectionState === 'failed') {
+          setState('failed')
+          setFout(t('oproep.geenVerbinding'))
         }
       }
 
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'connected') setState('active')
+        if (pc.connectionState === 'connected') {
+          verbonden = true
+          setState('active')
+        }
         if (pc.connectionState === 'failed') {
           setState('failed')
           setFout(t('oproep.geenVerbinding'))
@@ -259,7 +290,9 @@ export function useWebRTC(callId: string | null, rol: 'beller' | 'ontvanger') {
       // Geen verbinding na 25 seconden: dan zeggen we dat, in plaats van
       // eindeloos "Verbinden…" te tonen.
       const wachttijd = window.setTimeout(() => {
-        if (pc.connectionState !== 'connected') {
+        // Niet alleen connectionState: die blijft in Safari soms achter, en
+        // dan brak een lopend gesprek na 25 seconden af.
+        if (!verbonden) {
           setState('failed')
           setFout(t('oproep.nietTotStand'))
         }
@@ -268,6 +301,32 @@ export function useWebRTC(callId: string | null, rol: 'beller' | 'ontvanger') {
 
       let voorstel: RTCSessionDescriptionInit | null = null
       let antwoord: RTCSessionDescriptionInit | null = null
+
+      // Verbindingsmogelijkheden die pas klaar zijn nadat voorstel of
+      // antwoord vertrok. Een iPhone op 4G/5G vindt zijn TURN-adres vaak
+      // pas na de 3 seconden wachttijd; zonder dit gingen net die verloren,
+      // en dat zijn de enige die op mobiel internet werken.
+      let sdpVerstuurd = false
+      pc.onicecandidate = (e) => {
+        if (e.candidate && sdpVerstuurd) {
+          stuur({ soort: 'kandidaat', kandidaat: e.candidate.toJSON() })
+        }
+      }
+      const wachtrij: RTCIceCandidateInit[] = []
+      async function voegToe(k: RTCIceCandidateInit) {
+        if (!pc.remoteDescription) {
+          wachtrij.push(k)
+          return
+        }
+        try {
+          await pc.addIceCandidate(k)
+        } catch {
+          // Een kandidaat die niet past, is geen reden om op te geven.
+        }
+      }
+      async function leegWachtrij() {
+        while (wachtrij.length) await voegToe(wachtrij.shift()!)
+      }
 
       const kanaal = supabase.channel(`call:${callId}`, {
         config: { broadcast: { self: false } },
@@ -282,6 +341,7 @@ export function useWebRTC(callId: string | null, rol: 'beller' | 'ontvanger') {
               await pc.setLocalDescription(await pc.createOffer())
               await wachtOpKandidaten(pc)
               voorstel = pc.localDescription!.toJSON()
+              sdpVerstuurd = true
               stuur({ soort: 'offer', sdp: voorstel })
               // Blijf het voorstel herhalen tot er een antwoord is.
               herhaal(() => {
@@ -295,9 +355,11 @@ export function useWebRTC(callId: string | null, rol: 'beller' | 'ontvanger') {
           } else if (rol === 'ontvanger' && s.soort === 'offer') {
             if (!pc.remoteDescription) {
               await pc.setRemoteDescription(s.sdp)
+              await leegWachtrij()
               await pc.setLocalDescription(await pc.createAnswer())
               await wachtOpKandidaten(pc)
               antwoord = pc.localDescription!.toJSON()
+              sdpVerstuurd = true
             }
             // Ook bij een herhaald voorstel: het antwoord kan onderweg
             // verloren zijn gegaan.
@@ -305,7 +367,10 @@ export function useWebRTC(callId: string | null, rol: 'beller' | 'ontvanger') {
           } else if (rol === 'beller' && s.soort === 'answer') {
             if (pc.signalingState === 'have-local-offer') {
               await pc.setRemoteDescription(s.sdp)
+              await leegWachtrij()
             }
+          } else if (s.soort === 'kandidaat') {
+            await voegToe(s.kandidaat)
           } else if (s.soort === 'hangup') {
             stop()
             setState('ended')
